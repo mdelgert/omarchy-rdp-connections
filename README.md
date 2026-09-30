@@ -29,6 +29,25 @@ A saved screen that is not attached is skipped with a notification, and a connec
 
 Monitor layouts at negative coordinates are supported. Hyprland allows them, and monitor-management plugins that center an arrangement around a disabled panel routinely produce them.
 
+## Keybinding
+
+The bar button is not the only way in. The widget registers a Hyprland-callable IPC method, so a keybinding can open the manager without reaching for the bar. Add this to `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + R", "RDP connections", "omarchy-shell io.github.mdelgert.rdp-connections open")
+```
+
+Save the file — Omarchy reloads Hyprland on change, so the key is live immediately; `hyprctl reload` forces it. `SUPER + R` is unbound in a stock Omarchy install, which only claims `SUPER + CTRL + R` and its variants for reminders. To check any other key first:
+
+```bash
+omarchy menu keybindings --print        # every binding, with descriptions
+hyprctl binds -j | jq -r '.[] | "\(.modmask) \(.key)"'
+```
+
+Bind the IPC call, not the script. Running `scripts/rdp-menu` directly from a keybinding starts the manager with no channel back to the bar widget, and the masked password field lives in that widget — so **New connection** and **Password** would prompt with nothing able to answer. Going through `omarchy-shell` runs the menu as the widget's own child process, exactly as the bar button does.
+
+Two things follow from the handler living in the bar widget. The widget has to be enabled and present on a bar for the call to resolve; if it is not, `omarchy-shell` reports `Target not found`. And only one menu ever opens: a bar surface exists per monitor, so the handler is registered once per screen and the shell dispatches to one of them, and pressing the key again while a menu is already up does nothing rather than stacking a second one.
+
 ## Screenshots
 
 The RDP entry appears in the right side of the Omarchy bar.
