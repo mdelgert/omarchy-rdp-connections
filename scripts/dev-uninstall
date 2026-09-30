@@ -95,6 +95,33 @@ if (( ! installed_removed )) && [[ -x $target/scripts/stop-daemon ]]; then
   "$target/scripts/stop-daemon" || printf 'dev-uninstall: stop-daemon reported a problem; continuing\n' >&2
 fi
 
+# ---- Give back the keybinding, if one was ever taken.
+#
+# This is the only thing the plugin writes outside its own state directory, so
+# it is the only thing an uninstall has to undo out there. Left behind, the
+# block keeps a global chord bound to an IPC target that no longer answers --
+# the key silently stops working and nothing says why. The block is delimited,
+# so removing it is exact; everything else in bindings.lua is untouched.
+bindings_file="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
+marker="rdp-connections: keybinding"
+if [[ -f $bindings_file ]] && grep -qF -- "-- >>> $marker" "$bindings_file"; then
+  printf 'Removing the %s keybinding from %s\n' "$id" "${bindings_file/#$HOME/~}"
+  scratch="$(mktemp -- "$bindings_file.rdp.XXXXXX")"
+  if awk -v b="-- >>> $marker" -v e="-- <<< $marker" '
+       $0 == b { skip = 1; next }
+       skip { if ($0 == e) skip = 0; next }
+       /^[[:space:]]*$/ { held++; next }
+       { for (; held > 0; held--) print ""; print }
+     ' "$bindings_file" >"$scratch"; then
+    chmod --reference="$bindings_file" -- "$scratch" 2>/dev/null || chmod 644 -- "$scratch"
+    mv -f -- "$scratch" "$bindings_file"
+    command -v hyprctl >/dev/null 2>&1 && hyprctl reload config-only >/dev/null 2>&1
+  else
+    rm -f -- "$scratch"
+    printf 'dev-uninstall: could not rewrite %s; remove the block by hand\n' "$bindings_file" >&2
+  fi
+fi
+
 # Take it off the bar first, so shell.json does not keep an entry pointing at
 # files that are about to disappear.
 if command -v omarchy >/dev/null 2>&1; then

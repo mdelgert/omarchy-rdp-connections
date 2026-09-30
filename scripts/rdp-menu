@@ -22,6 +22,8 @@ umask 077
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=rdp-common
 source "$SCRIPT_DIR/rdp-common"
+# shellcheck source=rdp-binding
+source "$SCRIPT_DIR/rdp-binding"
 
 # Glyphs are taken from the set Omarchy's own menu already renders, so they
 # resolve in whatever Nerd Font the menu is configured with. Written as escapes
@@ -564,6 +566,77 @@ edit_network() {
   notify "Network set to $choice."
 }
 
+# --------------------------------------------------------------- keybinding
+
+# Opening the manager from a key rather than the bar. The binding is optional
+# and unset until asked for — see the note at the top of rdp-binding for why no
+# Omarchy plugin installs one on its own.
+#
+# Candidates are offered rather than typed, because omarchy-menu-input is a text
+# field and cannot capture a chord: making typing the only route means learning
+# Hyprland's exact spelling to do the most common thing. Each row carries what
+# already owns that chord, so a collision is visible before it is made rather
+# than after.
+edit_keybinding() {
+  local current answer choice raw combo owner detail reason
+  local -a options=()
+
+  current="$(binding_current)"
+
+  for combo in "${BINDING_CANDIDATES[@]}"; do
+    if [[ -n "$current" && "$(binding_fingerprint "$combo")" == "$(binding_fingerprint "$current")" ]]; then
+      detail="currently set"
+    else
+      owner="$(binding_conflict "$combo")"
+      # Our own row is not a collision with itself.
+      if [[ -n "$owner" && "$owner" != "$BINDING_DESCRIPTION" ]]; then
+        detail="already opens $owner"
+      else
+        detail="free"
+      fi
+    fi
+    options+=("$GLYPH_EDIT"$'\t'"$combo"$'\t'"$detail")
+  done
+  options+=("$GLYPH_EDIT"$'\t'"Type a combination"$'\t'"any modifiers plus one key")
+  [[ -z "$current" ]] || options+=("$GLYPH_REMOVE"$'\t'"Remove the keybinding")
+
+  answer="$(pick "Keybinding (${current:-not set})" "${options[@]}")" || return 0
+  choice="${answer%%$'\t'*}"
+
+  case "$choice" in
+    'Remove the keybinding')
+      if reason="$(binding_apply "")"; then
+        notify "Keybinding removed."
+      else
+        notify "$reason"
+      fi
+      return 0
+      ;;
+    'Type a combination')
+      raw="$(ask 'Key combination, such as SUPER + SHIFT + R')" || return 0
+      combo="$(binding_normalise "$(sanitize "$raw")")" || { notify "$combo"; return 0; }
+      ;;
+    *)
+      combo="$choice"
+      ;;
+  esac
+
+  # A chord that is already taken is refused rather than written. Hyprland lets
+  # a later binding win silently, so writing it would take the key away from
+  # whatever the user had there with nothing to say so.
+  owner="$(binding_conflict "$combo")"
+  if [[ -n "$owner" && "$owner" != "$BINDING_DESCRIPTION" ]]; then
+    notify "$combo already opens $owner — nothing was changed."
+    return 0
+  fi
+
+  if reason="$(binding_apply "$combo")"; then
+    notify "$combo now opens RDP Connections."
+  else
+    notify "$reason"
+  fi
+}
+
 # ------------------------------------------------------------------ actions
 
 # Every prompt is read into `raw` first: the helpers exit non-zero when the
@@ -685,16 +758,23 @@ connect_connection() {
 # -------------------------------------------------------------------- entry
 
 while true; do
+  # Keybinding sits last, with its current state as subtext: it is touched once
+  # and then never again, so it must not come between anyone and Connect. The
+  # subtext is never empty, because a row's trailing field is what the menu
+  # hands back as the stable key for same-named rows.
+  bound="$(binding_current)"
   action="$(pick 'RDP' \
     "$GLYPH_CONNECT	Connect" \
     "$GLYPH_NEW	New connection" \
     "$GLYPH_EDIT	Edit connection" \
-    "$GLYPH_REMOVE	Remove connection")" || exit 0
-  case "$action" in
+    "$GLYPH_REMOVE	Remove connection" \
+    "$GLYPH_EDIT	Keybinding	${bound:-not set}")" || exit 0
+  case "${action%%$'\t'*}" in
     'Connect') connect_connection ;;
     'New connection') new_connection ;;
     'Edit connection') edit_connection ;;
     'Remove connection') remove_connection ;;
+    'Keybinding') edit_keybinding ;;
     *) exit 0 ;;
   esac
 done

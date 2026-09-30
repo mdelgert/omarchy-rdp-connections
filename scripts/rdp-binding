@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+# RDP Connections for Omarchy — the optional Hyprland keybinding.
+# SPDX-License-Identifier: MIT
+#
+# Sourced by rdp-menu, never executed.
+#
+# Nothing is bound on install, and that is the convention rather than caution:
+# no Omarchy shell plugin ships a keybinding. Twenty of the built-ins expose an
+# IpcHandler that a key could call, and every key that actually calls one is
+# declared in Omarchy's own defaults — SUPER + CTRL + A for audio, B for
+# bluetooth, D for display, W for network, P for power. A plugin that claimed a
+# global chord by itself would shadow whatever the user already had on it, with
+# nothing on screen to say which plugin did it. So this asks, and only ever runs
+# because someone chose "Keybinding" in the menu.
+#
+# This is also the one place the plugin writes outside its own state directory.
+# Everything goes into ~/.config/hypr/bindings.lua, the file Omarchy reserves
+# for user overrides, inside a delimited block that follows the convention
+# already used in that file by omarchy-recipes:
+#
+#   -- >>> rdp-connections: keybinding
+#   o.bind("SUPER + R", "RDP connections", "omarchy-shell <plugin id> open")
+#   -- <<< rdp-connections: keybinding
+#
+# Nothing outside those two lines is ever rewritten, so the rest of the file —
+# and any other tool's block in it — survives byte for byte. That, plus
+# replacing the file through a temporary file in the same directory, is what
+# makes this safe. There is deliberately no timestamped backup copy: it would
+# protect nothing the delimiters do not already protect, and in practice those
+# copies just accumulate in ~/.config/hypr until someone prunes them by hand.
+
+BINDINGS_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
+BINDING_MARKER="rdp-connections: keybinding"
+BINDING_BEGIN="-- >>> $BINDING_MARKER"
+BINDING_END="-- <<< $BINDING_MARKER"
+
+# What `omarchy menu keybindings` will show for this binding.
+BINDING_DESCRIPTION="RDP connections"
+
+# The IPC target is the plugin id the bar widget registers its handler under.
+# Read from the manifest so the two cannot drift apart, with the literal as a
+# fallback.
+#
+# The `|| true` is what makes that fallback reachable. An assignment takes the
+# exit status of its command substitution, so under `set -e` a jq that fails --
+# an unreadable manifest, or a shimmed jq that cannot start -- would abort the
+# whole menu here instead, with nothing printed to say why.
+BINDING_TARGET="$(jq -r '.id // empty' "$SCRIPT_DIR/../manifest.json" 2>/dev/null || true)"
+[[ -n "$BINDING_TARGET" ]] || BINDING_TARGET="io.github.mdelgert.rdp-connections"
+
+# Offered in this order, with the first pre-selected. All three are unbound in a
+# stock Omarchy install: the reminder bindings take SUPER + CTRL + R and its
+# SHIFT and ALT variants, but the plain SUPER + R family is free. Omarchy's own
+# panel toggles live at SUPER + CTRL + <letter>, so that family is already full
+# here — and a bare SUPER chord is what Omarchy uses for opening something
+# rather than toggling a panel, which is the closer analogy for this menu.
+#
+# The menu still checks every one of these against the live binding list before
+# offering it, because a user's config is not a stock one.
+BINDING_CANDIDATES=("SUPER + R" "SUPER + SHIFT + R" "SUPER + ALT + R")
+
+# --------------------------------------------------------------- modifiers
+
+# Hyprland's modifier names, plus the aliases someone might reasonably type.
+binding_canonical_mod() {
+  case "${1^^}" in
+    SUPER | META | MOD | WIN | LOGO) printf 'SUPER' ;;
+    CTRL | CONTROL) printf 'CTRL' ;;
+    ALT) printf 'ALT' ;;
+    SHIFT) printf 'SHIFT' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Join the caller's arguments as " + ".
+binding_join() {
+  (( $# > 0 )) || return 0
+  printf '%s' "$1"
+  shift
+  printf ' + %s' "$@"
+}
+
+# Canonical "SUPER + CTRL + R" spelling of whatever was typed — `super+r`,
+# `SUPER R` and `Super + Ctrl + r` all land in the same place, because the whole
+# point of accepting typed input is not having to remember one exact spelling.
+#
+# Prints a reason and returns non-zero when the input is not modifiers plus one
+# key. The key is the only untrusted text this file puts inside a Lua string
+# literal, so restricting it to word characters is what keeps that safe as well
+# as correct.
+#
+# Single letters are upper-cased to match Omarchy's own style; anything longer
+# is left as typed, because Hyprland's named keysyms are spelled in lower case
+# (`comma`, `escape`) and rewriting them would break the binding.
+binding_normalise() {
+  local raw="$1" token mod key
+  local -a tokens=() mods=() ordered=()
+  read -ra tokens <<<"${raw//+/ }"
+  (( ${#tokens[@]} > 0 )) || { printf 'a key combination is required, such as SUPER + R'; return 1; }
+  for token in "${tokens[@]}"; do
+    [[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || { printf '"%s" is not a modifier or a key' "$token"; return 1; }
+  done
+  key="${tokens[-1]}"
+  unset 'tokens[-1]'
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    mod="$(binding_canonical_mod "$token")" || { printf '"%s" is not a modifier' "$token"; return 1; }
+    mods+=("$mod")
+  done
+  if binding_canonical_mod "$key" >/dev/null 2>&1; then
+    printf 'that names only modifiers, no key'
+    return 1
+  fi
+  (( ${#mods[@]} > 0 )) || { printf 'a bare key with no modifier would shadow typing it'; return 1; }
+  # Hyprland does not care about order, but a stable one keeps the written line
+  # from churning and makes two spellings of one chord render identically.
+  for mod in SUPER CTRL ALT SHIFT; do
+    [[ " ${mods[*]} " == *" $mod "* ]] && ordered+=("$mod")
+  done
+  (( ${#key} == 1 )) && key="${key^^}"
+  binding_join "${ordered[@]}" "$key"
+}
+
+# A chord reduced to something two spellings can be compared by: the modifiers
+# sorted, then the key in lower case. "SUPER CTRL + R" and "ctrl+super+r" both
+# reduce to "CTRL SUPER r".
+binding_fingerprint() {
+  local raw="$1" token mod key
+  local -a tokens=() mods=()
+  read -ra tokens <<<"${raw//+/ }"
+  (( ${#tokens[@]} > 0 )) || return 1
+  key="${tokens[-1],,}"
+  unset 'tokens[-1]'
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    mod="$(binding_canonical_mod "$token")" || return 1
+    mods+=("$mod")
+  done
+  printf '%s|%s' "$(printf '%s\n' ${mods[@]+"${mods[@]}"} | sort -u | tr '\n' ' ')" "$key"
+}
+
+# ---------------------------------------------------------------- conflicts
+
+# What already owns a chord, or nothing.
+#
+# `omarchy menu keybindings --print` is the only source that sees Omarchy's
+# defaults, the preinstalled app bindings and the user's own overrides together.
+# Its rows read
+#   SUPER CTRL + R                      → Set reminder
+# with the modifiers space separated rather than joined by "+", which is why the
+# comparison goes through a fingerprint instead of matching the text.
+#
+# A check that cannot run reports nothing rather than guessing, so being off an
+# Omarchy desktop never blocks the menu.
+binding_conflict() {
+  local want line left right fp
+  want="$(binding_fingerprint "$1")" || return 0
+  command -v omarchy >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    [[ "$line" == *→* ]] || continue
+    left="${line%%→*}"
+    right="${line#*→}"
+    fp="$(binding_fingerprint "$left")" || continue
+    if [[ "$fp" == "$want" ]]; then
+      # Strip the leading run of whitespace the listing pads with.
+      printf '%s' "${right#"${right%%[![:space:]]*}"}"
+      return 0
+    fi
+  done < <(timeout 15 omarchy menu keybindings --print 2>/dev/null)
+}
+
+# ------------------------------------------------------------------- block
+
+# The chord in our own block right now, or nothing when there is no block.
+binding_current() {
+  [[ -r "$BINDINGS_FILE" ]] || return 0
+  awk -v b="$BINDING_BEGIN" -v e="$BINDING_END" '
+    $0 == b { inside = 1; next }
+    $0 == e { inside = 0; next }
+    inside && match($0, /o\.bind\("[^"]+"/) {
+      print substr($0, RSTART + 8, RLENGTH - 9)
+      exit
+    }
+  ' "$BINDINGS_FILE"
+}
+
+# Refuse to touch a file whose block is malformed rather than guess where it was
+# meant to end. An opener with no closer would otherwise swallow everything
+# after it, and silently eating the rest of someone's bindings is far worse than
+# saying so and stopping.
+binding_block_ok() {
+  [[ -r "$BINDINGS_FILE" ]] || return 0
+  awk -v b="$BINDING_BEGIN" -v e="$BINDING_END" '
+    $0 == b { if (open) { bad = 1 } open = 1; begins++; next }
+    $0 == e { if (!open) { bad = 1 } open = 0; ends++; next }
+    END { exit (bad || open || begins > 1 || ends > 1) ? 1 : 0 }
+  ' "$BINDINGS_FILE"
+}
+
+# The file as it should be with this chord bound, on stdout. An empty chord
+# removes the block instead. An existing block is replaced where it stands, so
+# the binding does not migrate to the bottom of the file on every change.
+binding_render() {
+  local combo="${1-}" block=""
+  if [[ -n "$combo" ]]; then
+    block="$BINDING_BEGIN
+-- Managed by the RDP Connections menu (RDP → Keybinding). Change or remove it
+-- there rather than by hand, so the whole block goes with it.
+o.bind(\"$combo\", \"$BINDING_DESCRIPTION\", \"omarchy-shell $BINDING_TARGET open\")
+$BINDING_END"
+  fi
+  awk -v b="$BINDING_BEGIN" -v e="$BINDING_END" -v block="$block" '
+    $0 == b {
+      if (block != "") print block
+      replaced = 1
+      skip = 1
+      next
+    }
+    skip { if ($0 == e) skip = 0; next }
+    { print }
+    END {
+      if (!replaced && block != "") {
+        print ""
+        print block
+      }
+    }
+  ' "$BINDINGS_FILE" |
+    # Hold blank lines back and emit them only once something follows, which
+    # drops the trailing ones. Without this the blank line that separates an
+    # appended block from the rest of the file is left behind when the block is
+    # removed, so binding and unbinding would not round-trip to the same bytes.
+    # Blank lines inside the file are reproduced exactly as they were.
+    awk '
+      /^[[:space:]]*$/ { held++; next }
+      { for (; held > 0; held--) print ""; print }
+    '
+}
+
+# Replace the bindings file with stdin, atomically.
+binding_replace() {
+  local tmp
+  tmp="$(mktemp -- "$BINDINGS_FILE.rdp.XXXXXX")" || return 1
+  if ! cat >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  # rdp-menu runs under umask 077, so the mode has to be carried across
+  # explicitly or a 644 bindings file would come back owner-only.
+  chmod --reference="$BINDINGS_FILE" -- "$tmp" 2>/dev/null || chmod 644 -- "$tmp"
+  mv -f -- "$tmp" "$BINDINGS_FILE"
+}
+
+# ------------------------------------------------------------------- apply
+
+# Ask Hyprland to take the new file, and print anything it did not like.
+#
+# config-only on purpose: a full reload re-applies monitors, which is visible
+# and pointless for a keybinding change — and actively unwelcome when a
+# monitor-manager plugin owns the layout.
+binding_reload() {
+  local detail
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  hyprctl reload config-only >/dev/null 2>&1 || true
+  detail="$(hyprctl configerrors 2>/dev/null | head -n 3)"
+  [[ -n "$detail" && "${detail,,}" != no\ errors* ]] && printf '%s' "$detail"
+  return 0
+}
+
+# Hyprland's own answer to "is this chord bound now". This is the check that
+# catches a key name it would not take: an unknown modifier is a config error,
+# but an unknown keysym is quietly dropped instead.
+binding_is_live() {
+  local combo="$1" token mod key mask=0
+  local -a tokens=()
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  read -ra tokens <<<"${combo//+/ }"
+  key="${tokens[-1],,}"
+  unset 'tokens[-1]'
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    mod="$(binding_canonical_mod "$token")" || return 1
+    case "$mod" in
+      SHIFT) mask=$(( mask | 1 )) ;;
+      CTRL) mask=$(( mask | 4 )) ;;
+      ALT) mask=$(( mask | 8 )) ;;
+      SUPER) mask=$(( mask | 64 )) ;;
+    esac
+  done
+  hyprctl binds -j 2>/dev/null |
+    jq -e --argjson m "$mask" --arg k "$key" \
+      'any(.[]; .modmask == $m and (.key | ascii_downcase) == $k)' >/dev/null 2>&1
+}
+
+# Bind the chord, or unbind everything when it is empty. Prints a reason and
+# returns non-zero without leaving anything half-applied.
+#
+# The previous file is kept aside until Hyprland has confirmed the new one, so a
+# chord Hyprland will not take costs nothing: the file goes back exactly as it
+# was, rather than being left holding a binding that does not work.
+binding_apply() {
+  local combo="${1-}" rollback errors status=0
+  [[ -f "$BINDINGS_FILE" ]] || {
+    printf '%s does not exist — this needs an Omarchy desktop' "${BINDINGS_FILE/#$HOME/~}"
+    return 1
+  }
+  binding_block_ok || {
+    printf 'the managed block in %s is malformed; fix it by hand first' "${BINDINGS_FILE/#$HOME/~}"
+    return 1
+  }
+
+  rollback="$(mktemp -- "$STATE_DIR/bindings.rollback.XXXXXX")" || return 1
+  cp -- "$BINDINGS_FILE" "$rollback" || { rm -f -- "$rollback"; return 1; }
+
+  if ! binding_render "$combo" | binding_replace; then
+    rm -f -- "$rollback"
+    printf 'cannot write %s' "${BINDINGS_FILE/#$HOME/~}"
+    return 1
+  fi
+
+  errors="$(binding_reload)"
+  if [[ -n "$errors" ]] || { [[ -n "$combo" ]] && ! binding_is_live "$combo"; }; then
+    binding_replace <"$rollback"
+    binding_reload >/dev/null
+    printf 'Hyprland would not take %s, so nothing was changed%s' "$combo" "${errors:+: $errors}"
+    status=1
+  fi
+  rm -f -- "$rollback"
+  return "$status"
+}

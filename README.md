@@ -31,13 +31,39 @@ Monitor layouts at negative coordinates are supported. Hyprland allows them, and
 
 ## Keybinding
 
-The bar button is not the only way in. The widget registers a Hyprland-callable IPC method, so a keybinding can open the manager without reaching for the bar. Add this to `~/.config/hypr/bindings.lua`:
+The bar button is not the only way in. The widget registers a Hyprland-callable IPC method, so a key can open the manager without reaching for the bar.
+
+**No key is bound until you ask for one.** That is the convention, not caution: no Omarchy shell plugin ships a keybinding. Twenty of the built-ins expose an IPC method a key *could* call, and every key that actually calls one is declared in Omarchy's own defaults — `SUPER + CTRL + A` for audio, `B` for bluetooth, `D` for display, `W` for network, `P` for power. A plugin that claimed a global chord by itself would shadow whatever you already had on that key, with nothing on screen to say which plugin did it.
+
+### From the menu
+
+Choose **Keybinding** at the bottom of the RDP menu. Its subtext shows the current binding, or `not set`.
+
+```
+Keybinding (not set)
+  SUPER + R              free
+  SUPER + SHIFT + R      free
+  SUPER + ALT + R        free
+  Type a combination     any modifiers plus one key
+```
+
+Candidates are offered rather than typed because Omarchy's input prompt is a text field and cannot capture a chord — making typing the only route would mean learning Hyprland's exact spelling to do the most common thing. All three suggestions are unbound in a stock Omarchy install: the reminder bindings take `SUPER + CTRL + R` and its `SHIFT` and `ALT` variants, but the plain `SUPER + R` family is free.
+
+Each row says what already owns that chord, read from `omarchy menu keybindings --print` — the only source that sees Omarchy's defaults, the preinstalled app bindings and your own overrides together. A chord something else already owns is refused rather than written, because Hyprland lets a later binding win silently, which would take the key away from whatever you had there with no indication.
+
+**Type a combination** accepts any spelling — `super+r`, `SUPER R`, `Super + Ctrl + r` all resolve to the same chord — and rejects anything that is not modifiers plus one key. Once written, Hyprland is asked to reload and then asked whether the chord is actually bound; if it would not take it, the file goes back exactly as it was rather than being left holding a binding that does nothing.
+
+**Remove the keybinding** appears once one is set, and takes the block back out.
+
+### By hand
+
+The menu writes nothing you could not write yourself. In `~/.config/hypr/bindings.lua`:
 
 ```lua
 o.bind("SUPER + R", "RDP connections", "omarchy-shell io.github.mdelgert.rdp-connections open")
 ```
 
-Save the file — Omarchy reloads Hyprland on change, so the key is live immediately; `hyprctl reload` forces it. `SUPER + R` is unbound in a stock Omarchy install, which only claims `SUPER + CTRL + R` and its variants for reminders. To check any other key first:
+Save the file and `hyprctl reload config-only` to apply it without re-applying your monitor layout. To check a key first:
 
 ```bash
 omarchy menu keybindings --print        # every binding, with descriptions
@@ -100,13 +126,25 @@ The connection password is stored in the user's Secret Service keyring. The serv
 
 That line is drawn deliberately. While a session is unlocked, the Secret Service is readable over D-Bus by any process running as the user, which is the same exposure as an owner-only file — so the keyring only earns its cost for the one value whose disclosure at rest cannot be undone. This is the split Remmina, `mstsc`, and `ssh_config` all make: identity and configuration in config, authentication material in the keyring. A consequence worth having is that the connection list still renders, and can still be edited or removed, while the keyring is locked; only connecting needs an unlock.
 
-Installations created by an earlier version, which kept the server and user name in the keyring, are upgraded in place the first time the menu is opened with the keyring unlocked. The old keyring fields are cleared only after the values have been read back out of the index. The plugin does not edit Hyprland, Omarchy, shell, or bar configuration files.
+Installations created by an earlier version, which kept the server and user name in the keyring, are upgraded in place the first time the menu is opened with the keyring unlocked. The old keyring fields are cleared only after the values have been read back out of the index.
+
+The keybinding is the one thing the plugin writes outside its own state directory, and only when asked for it from the **Keybinding** menu. It goes into `~/.config/hypr/bindings.lua` — the file Omarchy reserves for user overrides — inside a delimited block that follows the convention already used there by `omarchy-recipes`:
+
+```lua
+-- >>> rdp-connections: keybinding
+o.bind("SUPER + R", "RDP connections", "omarchy-shell io.github.mdelgert.rdp-connections open")
+-- <<< rdp-connections: keybinding
+```
+
+Nothing outside those two lines is ever rewritten, so the rest of the file — and any other tool's block in it — survives byte for byte, and setting a binding and then removing it returns the file to exactly the bytes it started with. The replacement goes through a temporary file in the same directory, so an interrupted write cannot leave a half-written bindings file behind. There is deliberately no timestamped backup copy: it would protect nothing the delimiters do not already protect, and those copies accumulate in `~/.config/hypr` until someone prunes them by hand. A block that has been hand-edited into an unmatched state is reported and left alone rather than guessed at. No other Hyprland, Omarchy, shell, or bar configuration file is touched.
 
 The RDP client is configured for the working multi-monitor connection profile, including fullscreen, the selected monitors, audio, microphone, clipboard, camera, the H.264 4:4:4 graphics pipeline, and certificate-ignore behavior. The keyboard is grabbed for the duration of the session, which is FreeRDP's default: Hyprland's own bindings are suppressed while the session has focus, so `SUPER` and friends reach Windows instead of the host. Move focus to another window, or press `Ctrl+Alt+Enter`, to get them back. Certificate-ignore behavior bypasses server-certificate validation; connect only to hosts you trust.
 
 ## Removal
 
 Remove every saved connection from the RDP menu first if its keyring entry and its stored configuration should also be deleted. Then remove **RDP Connections** through Omarchy's plugin manager.
+
+If a keybinding was set, take it out from **Keybinding → Remove the keybinding** before uninstalling, or delete the delimited block from `~/.config/hypr/bindings.lua` afterwards. Left behind, it keeps a global chord bound to an IPC target that no longer answers — the key silently stops working and nothing says why. `scripts/dev-uninstall` removes the block for you.
 
 ## License
 
