@@ -6,13 +6,28 @@ RDP Connections is an Omarchy Quattro bar widget for creating, editing, removing
 
 Enable the plugin in Omarchy. Select **RDP** from the bar, then choose **Connect**, **New connection**, **Edit connection**, or **Remove connection**. The connection flow asks only for a server, user name, and password.
 
-**Edit connection** additionally offers a display **Name**, a **Monitors** choice, and a **Network** choice. A new connection spans every monitor, which is the previous behavior. To narrow it, pick the screens one at a time — each pick appends to the list, and **Save this order** stores it. The order matters: FreeRDP treats the first screen in the list as the session's primary, so `DP-9` then `DP-11` is a different desktop from `DP-11` then `DP-9`. **All monitors** restores the default and **Start over** clears the current selection.
+**Edit connection** additionally offers a display **Name**, a **Display** choice, and a **Network** choice.
+
+**Display** has four modes, because "how many screens should Windows see" and "where should this session sit on my desktop" are different questions and cannot both be answered at once — a fullscreen session that spans several outputs cannot also live on one workspace.
+
+| Mode | Behavior |
+| --- | --- |
+| **All monitors** | Spans every attached display. This is the default and the previous behavior. |
+| **Specific monitors** | Spans a chosen set. Pick the screens one at a time — each pick appends to the list, and **Save this order** stores it; **Start over** clears it. The order matters: FreeRDP treats the first screen as the session's primary, so `DP-9` then `DP-11` is a different desktop from `DP-11` then `DP-9`. |
+| **Workspace** | One screen, left on the workspace you choose. The session is moved there without following it, so you can switch away and come back with `SUPER`+*n*. Each row in the picker names the display its workspace rule currently pins it to. |
+| **Current monitor** | One screen, whichever one has focus at launch. |
+
+**Workspace** is the mode to reach for alongside a monitor-management plugin. It records no monitor identity at all: which physical panel workspace 5 is belongs entirely to Hyprland's `workspace_rule` pins, so rearranging displays by hand or through a plugin such as [hyprmoncfg](https://github.com/crmne/omarchy-hyprmoncfg) or Monitor Studio needs no change here. **Specific monitors** stays for the case a workspace cannot express: a guest that should see more than one display.
 
 **Network** sets FreeRDP's connection type. **Auto** is the default and the same thing FreeRDP does on its own: it measures the link during the handshake and adapts as it goes. **LAN** pins the profile instead — every desktop effect stays on and the probing stops — which suits a host on the same wire and hurts over a VPN or anything whose bandwidth moves. **Broadband**, **WAN**, and **Modem** pin the correspondingly leaner profiles.
 
-Display scaling is applied automatically. RDP only carries three scale factors, so the Hyprland scale of the session's primary screen — the first saved monitor, or the focused one when the connection spans everything — is snapped to 100%, 140%, or 180%.
+Display scaling is applied automatically. RDP only carries three scale factors, so the Hyprland scale of the session's primary screen — the first saved monitor, the workspace's own screen, or the focused one when the connection spans everything — is snapped to 100%, 140%, or 180%.
 
-Monitors are stored by connector name (`DP-11`), not by the numeric id that `sdl-freerdp3 /list:monitor` prints. Those ids are SDL display indices and shift whenever a display is plugged, unplugged, or redocked; the name is resolved to whatever id is correct at connect time. A saved screen that is not attached is skipped with a notification, and a connection whose screens are all absent falls back to spanning everything.
+Monitors are chosen by connector name (`DP-11`) and stored by description (`Dell Inc. DELL U3824DW 1N337B4`). Neither of the shorter names is durable: the numeric ids that `sdl-freerdp3 /list:monitor` prints are SDL display indices that shift whenever a display is plugged, unplugged, or redocked, and connector names are handed out in DisplayPort enumeration order, so two identical panels can trade names across a replug and quietly send a saved connection to the wrong screen. The description carries the model and serial, and is resolved to whatever id is correct at connect time. Connections saved by an earlier version are upgraded to descriptions on first run; a connector name left behind because that display was absent keeps working indefinitely.
+
+A saved screen that is not attached is skipped with a notification, and a connection whose screens are all absent falls back to spanning everything.
+
+Monitor layouts at negative coordinates are supported. Hyprland allows them, and monitor-management plugins that center an arrangement around a disabled panel routinely produce them.
 
 ## Screenshots
 
@@ -62,7 +77,7 @@ https://github.com/mdelgert/omarchy-rdp-connections
 
 ## Data handling
 
-The connection password is stored in the user's Secret Service keyring. The server, user name, display name, monitor choice, and network type are stored as configuration in `$XDG_STATE_HOME/omarchy-rdp-connections/connections.json`, an owner-only file in an owner-only directory, keyed by the same opaque identifier used for the keyring entry.
+The connection password is stored in the user's Secret Service keyring. The server, user name, display name, display choice, and network type are stored as configuration in `$XDG_STATE_HOME/omarchy-rdp-connections/connections.json`, an owner-only file in an owner-only directory, keyed by the same opaque identifier used for the keyring entry.
 
 That line is drawn deliberately. While a session is unlocked, the Secret Service is readable over D-Bus by any process running as the user, which is the same exposure as an owner-only file — so the keyring only earns its cost for the one value whose disclosure at rest cannot be undone. This is the split Remmina, `mstsc`, and `ssh_config` all make: identity and configuration in config, authentication material in the keyring. A consequence worth having is that the connection list still renders, and can still be edited or removed, while the keyring is locked; only connecting needs an unlock.
 

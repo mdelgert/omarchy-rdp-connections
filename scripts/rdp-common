@@ -38,59 +38,185 @@ hypr_env() {
 
 # ------------------------------------------------------------------ monitors
 
-# The Hyprland scale of one output, as an integer percentage.
-#
-# Takes a connector name and falls back to the focused output when the name is
-# empty or that display is not attached right now, so a connection saved on a
-# laptop panel still scales sensibly when it is opened on a dock. Prints 100
-# when Hyprland cannot be asked at all, which is the same as no scaling.
-monitor_scale_percent() {
-  local connector="${1-}" scale
-  scale="$(hyprctl monitors -j 2>/dev/null |
-    jq -r --arg n "$connector" \
-      '(map(select(.name == $n)) + map(select(.focused)) + .)[0].scale // empty' 2>/dev/null)"
-  [[ -n "$scale" ]] || scale=1
-  awk -v s="$scale" 'BEGIN { printf "%d", (s * 100) + 0.5 }'
-}
-
 # FreeRDP's own view of the outputs, one per line as
-#   <id>\t<connector>\t<WxH>\t<+x+y>\t<0|1 primary>
+#   <id>\t<connector>\t<description>\t<WxH>\t<+x+y>\t<0|1 primary>
 # parsed from `/list:monitor`, whose rows look like
 #   * [3] [Dell Inc. DELL U3824DW 1N337B4 (DP-11)] 3840x1600<TAB>+2560+0
 #
-# The ids are SDL display indices and move whenever a display is plugged,
-# unplugged or redocked — which is exactly why a connection stores the
-# connector name instead and resolves it here at launch time.
+# Three names for one screen, and all three are needed. The id is an SDL display
+# index and is the only thing FreeRDP accepts, but it moves whenever a display
+# is plugged, unplugged or redocked. The connector is what Hyprland calls the
+# output and what the user recognises, but it is handed out in DP enumeration
+# order, so two identical panels can trade names across a replug. The
+# description carries the model and serial and is the only one of the three that
+# is stable — so that is what a connection stores, and this is where it is
+# turned back into today's id.
 #
-# Timed out rather than trusted: this runs on the path that opens the menu,
-# and a wedged client must not hang the bar.
-monitor_rows() {
+# The offsets allow a minus after the sign. Hyprland is happy to lay monitors
+# out at negative coordinates and monitor-manager plugins that centre the
+# arrangement routinely do, which prints as "+5568+-1860"; a pattern that
+# accepts only "+5568+0" silently matches nothing and every screen disappears.
+#
+# Timed out rather than trusted: this runs on the path that opens the menu, and
+# a wedged client must not hang the bar.
+monitor_rows_uncached() {
   timeout 10 sdl-freerdp3 /list:monitor 2>/dev/null |
-    sed -nE 's/^[[:space:]]*(\*?)[[:space:]]*\[([0-9]+)\][[:space:]]+\[.*\(([^()]+)\)\][[:space:]]+([0-9]+x[0-9]+)[[:space:]]+([+-][0-9]+[+-][0-9]+).*$/\2\t\3\t\4\t\5\t\1/p' |
+    sed -nE 's/^[[:space:]]*(\*?)[[:space:]]*\[([0-9]+)\][[:space:]]+\[(.+)[[:space:]]\(([^()]+)\)\][[:space:]]+([0-9]+x[0-9]+)[[:space:]]+([+-]-?[0-9]+[+-]-?[0-9]+).*$/\2\t\4\t\3\t\5\t\6\t\1/p' |
     sed -E 's/\*$/1/; s/\t$/\t0/'
 }
 
-# Map stored connector names to today's ids, preserving the caller's order —
-# the order is the point, since FreeRDP treats the first id in /monitors: as
-# the primary screen of the session.
+# Same list, fetched once per process. Spawning the RDP client costs the better
+# part of a second and the menu asks for this list repeatedly as the user walks
+# through it, so the answer is cached. The cost is that a display plugged in
+# while the menu is open is not noticed until the menu is reopened.
+MONITOR_ROWS_CACHED=0
+MONITOR_ROWS=()
+
+monitor_rows() {
+  if (( ! MONITOR_ROWS_CACHED )); then
+    mapfile -t MONITOR_ROWS < <(monitor_rows_uncached)
+    MONITOR_ROWS_CACHED=1
+  fi
+  (( ${#MONITOR_ROWS[@]} > 0 )) && printf '%s\n' "${MONITOR_ROWS[@]}"
+  return 0
+}
+
+# Translate between the three names for one screen. Each takes a token that may
+# be a description or a connector — saved connections predate the switch to
+# descriptions, and Hyprland's own workspace rules name outputs either way —
+# and each falls back to echoing the token unchanged when that display is not
+# attached, so an unplugged monitor still reads as something in the UI.
+monitor_description() {
+  local token="$1" id connector desc
+  while IFS=$'\t' read -r id connector desc _ _ _; do
+    [[ "$token" == "$desc" || "$token" == "$connector" ]] && { printf '%s' "$desc"; return 0; }
+  done < <(monitor_rows)
+  printf '%s' "$token"
+}
+
+monitor_short_name() {
+  local token="$1" id connector desc
+  while IFS=$'\t' read -r id connector desc _ _ _; do
+    [[ "$token" == "$desc" || "$token" == "$connector" ]] && { printf '%s' "$connector"; return 0; }
+  done < <(monitor_rows)
+  printf '%s' "$token"
+}
+
+# Map stored monitor tokens to today's ids, preserving the caller's order — the
+# order is the point, since FreeRDP treats the first id in /monitors: as the
+# primary screen of the session.
 #
-# Usage: resolve_monitors DP-11 DP-9
-# Prints two lines: the comma-separated ids that resolved, then the names that
+# Usage: resolve_monitors "Dell Inc. DELL U3824DW 1N337B4" DP-9
+# Prints two lines: the comma-separated ids that resolved, then the tokens that
 # did not, space separated. Either line may be empty, so a caller can tell
 # "nothing attached" from "some of it moved" and decide what to do.
 resolve_monitors() {
   local -a rows=() ids=() missing=()
-  local name row id connector
+  local token row id connector desc
   mapfile -t rows < <(monitor_rows)
-  for name in "$@"; do
+  for token in "$@"; do
     id=""
     for row in ${rows[@]+"${rows[@]}"}; do
-      IFS=$'\t' read -r id connector _ _ _ <<<"$row"
-      [[ "$connector" == "$name" ]] && break
+      IFS=$'\t' read -r id connector desc _ _ _ <<<"$row"
+      [[ "$token" == "$desc" || "$token" == "$connector" ]] && break
       id=""
     done
-    if [[ -n "$id" ]]; then ids+=("$id"); else missing+=("$name"); fi
+    if [[ -n "$id" ]]; then ids+=("$id"); else missing+=("$token"); fi
   done
   (IFS=,; printf '%s\n' "${ids[*]-}")
   printf '%s\n' "${missing[*]-}"
+}
+
+# The description of the focused output, which is what "current monitor" means
+# at launch time. Empty when Hyprland cannot be asked.
+focused_monitor() {
+  hyprctl monitors -j 2>/dev/null |
+    jq -r '(map(select(.focused)) + .)[0].description // empty' 2>/dev/null
+}
+
+# The Hyprland scale of one output, as an integer percentage.
+#
+# Takes a description or connector and falls back to the focused output when the
+# token is empty or that display is not attached right now, so a connection
+# saved on a laptop panel still scales sensibly when it is opened on a dock.
+# Prints 100 when Hyprland cannot be asked at all, which is the same as no
+# scaling.
+monitor_scale_percent() {
+  local token="${1-}" scale
+  scale="$(hyprctl monitors -j 2>/dev/null |
+    jq -r --arg n "$token" \
+      '(map(select(.description == $n or .name == $n)) + map(select(.focused)) + .)[0].scale // empty' 2>/dev/null)"
+  [[ -n "$scale" ]] || scale=1
+  awk -v s="$scale" 'BEGIN { printf "%d", (s * 100) + 0.5 }'
+}
+
+# ---------------------------------------------------------------- workspaces
+
+# The output a workspace lives on. A workspace that exists right now is
+# authoritative; one that has never been opened is looked up in the workspace
+# rules instead, which is where Omarchy and the monitor-manager plugins write
+# their pins. Rules may name an output as a connector or as "desc:<model>", so
+# the prefix is stripped and the answer normalised to a connector when that
+# display is attached — every consumer here accepts either form.
+#
+# Non-zero when the workspace is pinned to nothing, which means it follows
+# focus and there is no screen to name.
+workspace_monitor() {
+  local ws="$1" token
+  token="$(hyprctl workspaces -j 2>/dev/null |
+    jq -r --arg w "$ws" 'map(select((.id | tostring) == $w)) | .[0].monitor // empty' 2>/dev/null)"
+  [[ -n "$token" ]] || token="$(hyprctl workspacerules -j 2>/dev/null |
+    jq -r --arg w "$ws" 'map(select(.workspaceString == $w)) | .[0].monitor // empty' 2>/dev/null)"
+  token="${token#desc:}"
+  [[ -n "$token" ]] || return 1
+  monitor_short_name "$token"
+}
+
+# How long to wait for the client's window to appear before giving up on
+# placing it. Generous on purpose: the window only maps once the RDP handshake
+# completes, and that can take a while on a slow link or a host that is still
+# booting.
+PLACE_TIMEOUT_MS=120000
+
+# Park a window on a workspace without following it there — not following is
+# the entire point of the mode, since the session is meant to sit waiting while
+# you work somewhere else.
+#
+# The window is matched by pid because that is the only identifier that can tell
+# two simultaneous sessions apart: every FreeRDP window shares one app-id, and
+# the title is the server name, which two connections to the same host would
+# also share. Hyprland reports the pid of the Wayland client, which is the
+# process this function is handed.
+#
+# Giving up is not an error worth interrupting anyone for: the session simply
+# stays on the workspace it opened on, which is what this plugin did before the
+# setting existed.
+place_on_workspace() {
+  local ws="$1" pid="$2" waited=0
+  [[ "$ws" =~ ^[0-9]+$ && "$pid" =~ ^[0-9]+$ ]] || return 1
+  while (( waited < PLACE_TIMEOUT_MS )); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    if hyprctl clients -j 2>/dev/null |
+      jq -e --arg p "$pid" 'any(.[]; (.pid | tostring) == $p)' >/dev/null 2>&1; then
+      # Omarchy configures Hyprland in Lua, so hyprctl parses a dispatch as a
+      # Lua expression and the old string dispatchers are gone. The legacy form
+      # is still tried as a fallback for a Hyprland that predates that switch.
+      #
+      # The reply is captured rather than piped into grep: hyprctl's answer is
+      # two bytes, and a grep that exits on the first match can close the pipe
+      # first, which under `set -o pipefail` turns a successful move into a
+      # failed status and sends the caller down the fallback path for nothing.
+      local reply
+      reply="$(hyprctl dispatch \
+        "hl.dsp.window.move({ workspace = '$ws', window = 'pid:$pid', follow = false })" \
+        2>/dev/null || true)"
+      if [[ "$reply" != ok* ]]; then
+        hyprctl dispatch movetoworkspacesilent "$ws,pid:$pid" >/dev/null 2>&1 || return 1
+      fi
+      return 0
+    fi
+    sleep 0.25
+    waited=$(( waited + 250 ))
+  done
+  return 1
 }

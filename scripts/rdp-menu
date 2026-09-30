@@ -80,7 +80,7 @@ if ! flock -n 9; then
   exit 0
 fi
 
-[[ -e "$INDEX_FILE" ]] || printf '%s\n' '{"version":2,"connections":[]}' >"$INDEX_FILE"
+[[ -e "$INDEX_FILE" ]] || printf '%s\n' '{"version":3,"connections":[]}' >"$INDEX_FILE"
 jq -e 'has("connections") and (.connections | type == "array")' "$INDEX_FILE" >/dev/null 2>&1 \
   || die "Connection index is unreadable: $INDEX_FILE"
 
@@ -205,7 +205,45 @@ migrate_index() {
   notify "Saved connections upgraded; only passwords remain in the keyring."
 }
 
+# v2 kept a bare monitor list where v3 keeps an explicit display mode. An empty
+# list meant the whole desktop and a populated one meant those screens, so the
+# mode can be inferred without asking anyone.
+#
+# Stored monitor names are upgraded from connectors to descriptions in the same
+# pass. A connector is handed out in DP enumeration order, so two identical
+# panels can trade names across a replug and a saved connection would then open
+# on the wrong screen without ever looking wrong. The upgrade only runs when the
+# monitor list could actually be read — rewriting names against an empty list
+# would be worse than leaving them alone, and resolution accepts either form
+# indefinitely, so a name left behind keeps working.
+migrate_display() {
+  local -a legacy=()
+  mapfile -t legacy < <(jq -r '.connections[] | select(has("display") | not) | .id' "$INDEX_FILE")
+  (( ${#legacy[@]} > 0 )) || return 0
+
+  local id mode token upgrade=0
+  local -a m=() upgraded=()
+  hypr_env 2>/dev/null && (( $(monitor_rows | wc -l) > 0 )) && upgrade=1
+
+  for id in "${legacy[@]}"; do
+    mapfile -t m < <(conn_monitors "$id")
+    if (( ${#m[@]} > 0 )); then mode=monitors; else mode=all; fi
+    upgraded=()
+    for token in ${m[@]+"${m[@]}"}; do
+      if (( upgrade )); then upgraded+=("$(monitor_description "$token")"); else upgraded+=("$token"); fi
+    done
+    jq --arg id "$id" --arg mode "$mode" \
+      --argjson mons "$(printf '%s\n' ${upgraded[@]+"${upgraded[@]}"} | jq -R . | jq -sc 'map(select(. != ""))')" \
+      '.connections |= map(if .id == $id
+                           then . + {display: $mode, monitors: $mons,
+                                     workspace: (.workspace // "")}
+                           else . end)' "$INDEX_FILE" | write_index
+  done
+  jq '.version = 3' "$INDEX_FILE" | write_index
+}
+
 migrate_index
+migrate_display
 
 # ----------------------------------------------------------------------- ui
 
@@ -310,12 +348,50 @@ choose_id() {
   return 1
 }
 
-# ------------------------------------------------------------------ monitors
+# ------------------------------------------------------------------- display
+#
+# One setting with four modes rather than several independent ones, because
+# spanning and parking are mutually exclusive at runtime: a fullscreen multimon
+# session owns several outputs at once, so it cannot also sit on a single
+# workspace.
+#
+#   all       every attached display, as this plugin has always done
+#   monitors  an ordered subset, spanned; the first is the session's primary
+#   workspace one screen, parked on a workspace you can switch away from
+#   current   one screen, whichever one has focus at launch
+#
+# Workspace mode is deliberately the one that stores no monitor identity at all.
+# Which physical panel workspace 5 is belongs to Hyprland's workspace rules, so
+# a layout rearranged by hand or by a monitor-manager plugin needs no change
+# here — whereas a saved monitor list has to be revisited. Monitor mode stays
+# for the case workspaces cannot express: a guest that should see more than one
+# display.
 
-# Reads the caller's MONITORS array and renders it the way the prompt and the
-# notifications want to say it.
-monitors_summary() {
-  if (( $# == 0 )); then printf 'all monitors'; else (IFS=', '; printf '%s' "$*"); fi
+# "$*" joins on the first character of IFS only, so a two-character separator
+# has to be built by hand.
+join_list() {
+  (( $# > 0 )) || { printf 'none yet'; return 0; }
+  printf '%s' "$1"
+  shift
+  printf ', %s' "$@"
+}
+
+# How a connection's display setting reads in a prompt or a notification.
+display_summary() {
+  local id="$1" mode token
+  local -a m=() labels=()
+  mode="$(conn_get "$id" display)"
+  mapfile -t m < <(conn_monitors "$id")
+  [[ -n "$mode" ]] || if (( ${#m[@]} > 0 )); then mode=monitors; else mode=all; fi
+  case "$mode" in
+    workspace) printf 'workspace %s' "$(conn_get "$id" workspace)" ;;
+    current) printf 'current monitor' ;;
+    monitors)
+      for token in ${m[@]+"${m[@]}"}; do labels+=("$(monitor_short_name "$token")"); done
+      join_list ${labels[@]+"${labels[@]}"}
+      ;;
+    *) printf 'all monitors' ;;
+  esac
 }
 
 # Build an ordered monitor selection one pick at a time. Order is the whole
@@ -323,39 +399,48 @@ monitors_summary() {
 # session's primary screen, so "DP-9 then DP-11" is a different desktop from
 # "DP-11 then DP-9".
 #
-# Picks are stored as connector names, not the ids FreeRDP prints. Those ids
-# are SDL display indices that shift when a display is plugged, unplugged or
-# redocked, so a saved "3" silently becomes the wrong screen; rdp-launch
-# resolves the names to whatever the ids are at connect time.
+# Picked by connector, stored by description. The connector is what is printed
+# on the back of the machine and what Hyprland calls the output, so it is what
+# the user is choosing between; the description carries the model and serial and
+# is the only name that survives a replug, so it is what gets written down. See
+# rdp-common.
 #
 # An option carries its geometry as menu subtext, which comes back appended
-# after a tab — so the connector name is always the field before the first
-# tab, and the plain action rows below return their label alone.
+# after a tab — so the connector is always the field before the first tab, and
+# the plain action rows below return their label alone.
+#
+# Returns non-zero unless a selection was actually saved, so the caller knows
+# not to switch the connection into monitor mode.
 edit_monitors() {
   local id="$1"
-  local -a rows=() chosen=() options=()
-  local row mid connector geom primary detail answer choice c already
+  local -a rows=() chosen=() labels=() options=()
+  local row connector desc geom primary detail answer choice c token already
 
-  hypr_env || { notify "No running Hyprland instance was found."; return 0; }
   mapfile -t rows < <(monitor_rows)
   (( ${#rows[@]} > 0 )) || {
-    notify "No monitors were detected — leaving this connection on all monitors."
-    return 0
+    notify "No monitors were detected — this connection was left unchanged."
+    return 1
   }
 
+  # A saved list is shown back through the same labels the picker uses, so a
+  # connection saved on a display that has since been unplugged still reads as
+  # something rather than vanishing.
   mapfile -t chosen < <(conn_monitors "$id")
+  for token in ${chosen[@]+"${chosen[@]}"}; do
+    labels+=("$(monitor_short_name "$token")")
+  done
 
   while true; do
-    options=("$GLYPH_HOST"$'\t'"All monitors")
+    options=()
     for row in "${rows[@]}"; do
-      IFS=$'\t' read -r mid connector geom _ primary <<<"$row"
+      IFS=$'\t' read -r _ connector desc geom _ primary <<<"$row"
       already=0
       for c in ${chosen[@]+"${chosen[@]}"}; do
-        [[ "$c" == "$connector" ]] && already=1
+        [[ "$c" == "$desc" || "$c" == "$connector" ]] && already=1
       done
       (( already )) && continue
-      detail="$geom"
-      (( primary )) && detail="$geom · primary"
+      detail="$desc · $geom"
+      (( primary )) && detail="$detail · primary"
       options+=("$GLYPH_HOST"$'\t'"$connector"$'\t'"$detail")
     done
     if (( ${#chosen[@]} > 0 )); then
@@ -363,27 +448,90 @@ edit_monitors() {
       options+=("$GLYPH_REMOVE"$'\t'"Start over")
     fi
 
-    answer="$(pick "Monitors: $(monitors_summary ${chosen[@]+"${chosen[@]}"})" "${options[@]}")" || return 0
+    answer="$(pick "Spanning: $(join_list ${labels[@]+"${labels[@]}"})" "${options[@]}")" || return 1
     choice="${answer%%$'\t'*}"
     case "$choice" in
-      'All monitors')
-        conn_set_monitors "$id" '[]'
-        notify "Monitors set to all."
-        return 0
-        ;;
       'Save this order')
         conn_set_monitors "$id" "$(printf '%s\n' "${chosen[@]}" | jq -R . | jq -sc .)"
-        notify "Monitors set to $(monitors_summary "${chosen[@]}")."
         return 0
         ;;
       'Start over')
         chosen=()
+        labels=()
         ;;
       *)
-        chosen+=("$choice")
+        for row in "${rows[@]}"; do
+          IFS=$'\t' read -r _ connector desc geom _ primary <<<"$row"
+          if [[ "$connector" == "$choice" ]]; then
+            chosen+=("$desc")
+            labels+=("$connector")
+            break
+          fi
+        done
         ;;
     esac
   done
+}
+
+# Workspaces 1 to 10 are the ones Omarchy binds to SUPER+1..0, so they are the
+# ones a session can actually be got back to with one key. Each row names the
+# display its workspace rule pins it to, which is the information that makes the
+# choice meaningful — and which comes from Hyprland, not from anything stored
+# here.
+pick_workspace() {
+  local -a options=()
+  local ws token answer
+  for ws in 1 2 3 4 5 6 7 8 9 10; do
+    if token="$(workspace_monitor "$ws")"; then
+      options+=("$GLYPH_HOST"$'\t'"Workspace $ws"$'\t'"$token")
+    else
+      options+=("$GLYPH_HOST"$'\t'"Workspace $ws"$'\t'"not pinned — follows focus")
+    fi
+  done
+  answer="$(pick 'Leave the session on which workspace?' "${options[@]}")" || return 1
+  answer="${answer%%$'\t'*}"
+  [[ "$answer" =~ ^Workspace\ ([0-9]+)$ ]] || return 1
+  printf '%s' "${BASH_REMATCH[1]}"
+}
+
+edit_display() {
+  local id="$1" answer choice ws
+
+  hypr_env || { notify "No running Hyprland instance was found."; return 0; }
+
+  answer="$(pick "Display (now: $(display_summary "$id"))" \
+    "$GLYPH_HOST"$'\t'"All monitors"$'\t'"span every attached display" \
+    "$GLYPH_HOST"$'\t'"Specific monitors"$'\t'"span a chosen set, in order" \
+    "$GLYPH_HOST"$'\t'"Workspace"$'\t'"one screen, waiting where you left it" \
+    "$GLYPH_HOST"$'\t'"Current monitor"$'\t'"one screen, wherever focus is")" || return 0
+  choice="${answer%%$'\t'*}"
+
+  case "$choice" in
+    'All monitors')
+      conn_set "$id" display all
+      conn_set_monitors "$id" '[]'
+      notify "Display set to all monitors."
+      ;;
+    'Specific monitors')
+      # Only switch mode once a list has actually been saved, so backing out of
+      # the picker leaves the connection exactly as it was.
+      edit_monitors "$id" || return 0
+      conn_set "$id" display monitors
+      notify "Display set to $(display_summary "$id")."
+      ;;
+    'Workspace')
+      ws="$(pick_workspace)" || return 0
+      conn_set "$id" workspace "$ws"
+      conn_set "$id" display workspace
+      conn_set_monitors "$id" '[]'
+      notify "Display set to workspace $ws."
+      ;;
+    'Current monitor')
+      conn_set "$id" display current
+      conn_set_monitors "$id" '[]'
+      notify "Display set to the current monitor."
+      ;;
+  esac
 }
 
 # ------------------------------------------------------------------- network
@@ -442,12 +590,12 @@ new_connection() {
 
   # Keyring first: a failure there must not leave an index entry that cannot
   # log in. A new connection spans every monitor, as it always has; the
-  # monitor picker lives in Edit so the create flow stays three prompts long.
+  # display picker lives in Edit so the create flow stays three prompts long.
   id="$(new_id)"
   secret_set "$id" "$server" password "$password" || die "Could not write to the keyring."
   jq --arg id "$id" --arg server "$server" --arg username "$username" \
     '.connections += [{id: $id, name: "", server: $server, username: $username,
-                       monitors: [], network: ""}]' \
+                       display: "all", monitors: [], workspace: "", network: ""}]' \
     "$INDEX_FILE" | write_index
   notify "Connection saved."
 }
@@ -465,7 +613,7 @@ edit_connection() {
       "$GLYPH_HOST	Server" \
       "$GLYPH_EDIT	Username" \
       "$GLYPH_EDIT	Password" \
-      "$GLYPH_HOST	Monitors" \
+      "$GLYPH_HOST	Display" \
       "$GLYPH_EDIT	Network")" || return 0
 
     case "$field" in
@@ -497,8 +645,8 @@ edit_connection() {
           || die "Could not write to the keyring."
         notify "Password updated."
         ;;
-      Monitors)
-        edit_monitors "$id"
+      Display)
+        edit_display "$id"
         ;;
       Network)
         edit_network "$id"

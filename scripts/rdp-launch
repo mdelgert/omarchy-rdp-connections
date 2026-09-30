@@ -39,10 +39,14 @@ done
 [[ -r "$INDEX_FILE" ]] || die "No saved connections were found."
 
 mapfile -t fields < <(jq -r --arg id "$id" \
-  '.connections[] | select(.id == $id) | .server // "", .username // "", .network // ""' "$INDEX_FILE")
+  '.connections[] | select(.id == $id)
+   | .server // "", .username // "", .network // "", .display // "",
+     (.workspace // "" | tostring)' "$INDEX_FILE")
 server="${fields[0]-}"
 username="${fields[1]-}"
 network="${fields[2]-}"
+display="${fields[3]-}"
+workspace="${fields[4]-}"
 mapfile -t monitors < <(jq -r --arg id "$id" \
   '.connections[] | select(.id == $id) | (.monitors // [])[]' "$INDEX_FILE")
 
@@ -64,29 +68,97 @@ done
 
 hypr_env || die "No running Hyprland instance was found."
 
-# ------------------------------------------------------------------- launch
+# ------------------------------------------------------------------- display
+#
+# Four modes, one setting. Spanning and parking are mutually exclusive at
+# runtime — a fullscreen multimon session owns several outputs at once, so it
+# cannot also sit on a single workspace — which is why this is a mode rather
+# than two independent options.
+#
+#   all       every attached display, as this plugin has always done
+#   monitors  an ordered subset, spanned; the first is the session's primary
+#   workspace one screen, parked on a workspace you can switch away from
+#   current   one screen, whichever one has focus at launch
+#
+# A connection with no mode recorded predates the setting, where an empty
+# monitor list meant the whole desktop and a populated one meant those screens.
+[[ -n "$display" ]] || if (( ${#monitors[@]} > 0 )); then display=monitors; else display=all; fi
 
-# No saved monitors means the whole desktop, which is what this plugin has
-# always done. A saved list is resolved from connector names to the ids
-# FreeRDP is using right now — see rdp-common for why the names are what get
-# stored. A display that is not currently attached is dropped rather than
-# allowed to shift every id after it onto the wrong screen.
+# The screen whose Hyprland scale decides /scale below: the session's primary,
+# whatever that works out to be for this mode. Empty falls back to the focused
+# output, which is the right answer for "all monitors".
+scale_token=""
 monitor_args=()
-if (( ${#monitors[@]} > 0 )); then
-  mapfile -t resolved < <(resolve_monitors "${monitors[@]}")
-  ids="${resolved[0]-}"
-  missing="${resolved[1]-}"
-  [[ -z "$missing" ]] || notify "Not attached right now: $missing"
-  if [[ -z "$ids" ]]; then
-    notify "None of this connection's monitors are attached — using all of them."
-  elif [[ "$ids" == *,* ]]; then
+place_workspace=""
+
+# Turn a resolved id list into arguments. /multimon is what makes FreeRDP span,
+# so a single screen deliberately gets only /monitors: — with /multimon it would
+# stretch across the whole desktop anyway.
+set_monitor_args() {
+  local ids="$1"
+  if [[ "$ids" == *,* ]]; then
     monitor_args=(/multimon "/monitors:$ids")
-  else
-    # One screen: /multimon would still span, so fullscreen alone targets it.
+  elif [[ -n "$ids" ]]; then
     monitor_args=("/monitors:$ids")
   fi
+}
+
+case "$display" in
+  monitors)
+    # Stored tokens are resolved to the ids FreeRDP is using right now — see
+    # rdp-common for why names are what get stored. A display that is not
+    # currently attached is dropped rather than allowed to shift every id after
+    # it onto the wrong screen.
+    if (( ${#monitors[@]} > 0 )); then
+      mapfile -t resolved < <(resolve_monitors "${monitors[@]}")
+      ids="${resolved[0]-}"
+      missing="${resolved[1]-}"
+      [[ -z "$missing" ]] || notify "Not attached right now: $missing"
+      [[ -n "$ids" ]] || notify "None of this connection's monitors are attached — using all of them."
+      set_monitor_args "$ids"
+      scale_token="${monitors[0]-}"
+    fi
+    ;;
+
+  workspace)
+    # Nothing about which physical screen this is gets stored: the workspace's
+    # monitor comes from Hyprland's own workspace rules, so rearranging the
+    # desks — by hand or through a monitor-manager plugin — needs no change
+    # here. That is the whole reason the mode exists.
+    if [[ "$workspace" =~ ^[0-9]+$ ]]; then
+      place_workspace="$workspace"
+      # Sizing the session to that workspace's screen up front means the guest
+      # never has to renegotiate its resolution after the move. An unpinned
+      # workspace names no screen, so the window is left to open where it opens
+      # and only the move is applied.
+      if token="$(workspace_monitor "$workspace")"; then
+        mapfile -t resolved < <(resolve_monitors "$token")
+        set_monitor_args "${resolved[0]-}"
+        scale_token="$token"
+      fi
+    else
+      notify "No workspace is set for this connection — using all monitors."
+      monitor_args=(/multimon)
+    fi
+    ;;
+
+  current)
+    token="$(focused_monitor)"
+    if [[ -n "$token" ]]; then
+      mapfile -t resolved < <(resolve_monitors "$token")
+      set_monitor_args "${resolved[0]-}"
+      scale_token="$token"
+    fi
+    ;;
+esac
+
+# "all" lands here, and so does any mode whose screen could not be resolved —
+# spanning the desktop is the behaviour this plugin has always defaulted to.
+# Workspace mode is the one exception: it wants a single screen, and adding
+# /multimon would make the window span outputs it is about to be moved off.
+if (( ${#monitor_args[@]} == 0 )) && [[ -z "$place_workspace" ]]; then
+  monitor_args=(/multimon)
 fi
-(( ${#monitor_args[@]} > 0 )) || monitor_args=(/multimon)
 
 # -------------------------------------------------------------------- scaling
 #
@@ -94,11 +166,9 @@ fi
 # display Windows lands at a fraction of the size everything else on the screen
 # is. /scale only takes RDP's own DesktopScaleFactor steps — 100, 140 or 180 —
 # so the monitor's Hyprland scale is snapped to the nearest one, the same
-# mapping omarchy-windows-vm uses. The screen that decides it is the session's
-# primary: the first saved monitor, or the focused one when the connection
-# spans everything.
+# mapping omarchy-windows-vm uses.
 scale_args=()
-scale_percent="$(monitor_scale_percent "${monitors[0]-}")"
+scale_percent="$(monitor_scale_percent "$scale_token")"
 if (( scale_percent >= 170 )); then
   scale_args=(/scale:180)
 elif (( scale_percent >= 130 )); then
@@ -146,9 +216,25 @@ args=(
   +f
   ${network_args[@]+"${network_args[@]}"}
   ${scale_args[@]+"${scale_args[@]}"}
-  "${monitor_args[@]}"
+  ${monitor_args[@]+"${monitor_args[@]}"}
 )
 
 # printf is a shell builtin, so the credentials are written straight down the
 # pipe by this process and never become another process's arguments.
-printf '%s\n' "${args[@]}" | exec sdl-freerdp3 /args-from:stdin
+if [[ -n "$place_workspace" ]]; then
+  # Workspace mode needs the client's own pid to find its window, so the client
+  # is kept as a child rather than exec'd over. For a pipeline, $! is the pid of
+  # the last command in it, which is the client.
+  printf '%s\n' "${args[@]}" | sdl-freerdp3 /args-from:stdin &
+  client_pid=$!
+  # A client that exits before its window ever maps is a failed connection, and
+  # FreeRDP has already said so — there is nothing to add. Only a session that
+  # is still running and still in the wrong place is worth a word.
+  if ! place_on_workspace "$place_workspace" "$client_pid" &&
+    kill -0 "$client_pid" 2>/dev/null; then
+    notify "Could not move the session to workspace $place_workspace."
+  fi
+  wait "$client_pid"
+else
+  printf '%s\n' "${args[@]}" | exec sdl-freerdp3 /args-from:stdin
+fi
