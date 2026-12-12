@@ -41,12 +41,14 @@ done
 mapfile -t fields < <(jq -r --arg id "$id" \
   '.connections[] | select(.id == $id)
    | .server // "", .username // "", .network // "", .display // "",
-     (.workspace // "" | tostring)' "$INDEX_FILE")
+     (.workspace // "" | tostring), .smartcard // "on", .printer // "off"' "$INDEX_FILE")
 server="${fields[0]-}"
 username="${fields[1]-}"
 network="${fields[2]-}"
 display="${fields[3]-}"
 workspace="${fields[4]-}"
+smartcard="${fields[5]-on}"
+printer="${fields[6]-off}"
 mapfile -t monitors < <(jq -r --arg id "$id" \
   '.connections[] | select(.id == $id) | (.monitors // [])[]' "$INDEX_FILE")
 
@@ -192,6 +194,15 @@ case "$network" in
   *) notify "Ignoring unknown network type: $network" ;;
 esac
 
+# --------------------------------------------------------------------- devices
+
+# Per-connection redirection, toggled under Edit → Devices. Smartcard defaults
+# on because it was always passed before it became a setting; printer defaults
+# off. /printer with no name hands over every local CUPS queue.
+device_args=()
+[[ "$smartcard" == off ]] || device_args+=(/smartcard)
+[[ "$printer" == on ]] && device_args+=(/printer)
+
 # There is deliberately no -grab-keyboard here. FreeRDP grabs the keyboard by
 # default (GrabKeyboard is TRUE in `sdl-freerdp3 /list:tune`), and that grab is
 # what sends SUPER and the rest to Windows. Disabling it leaves every Hyprland
@@ -214,6 +225,7 @@ args=(
   # stops being exactly the size it was at connect time.
   +dynamic-resolution
   +f
+  ${device_args[@]+"${device_args[@]}"}
   ${network_args[@]+"${network_args[@]}"}
   ${scale_args[@]+"${scale_args[@]}"}
   ${monitor_args[@]+"${monitor_args[@]}"}

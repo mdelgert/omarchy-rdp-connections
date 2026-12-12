@@ -566,6 +566,45 @@ edit_network() {
   notify "Network set to $choice."
 }
 
+# ------------------------------------------------------------------ devices
+
+# Local devices handed through to the guest, each switched per connection.
+# Stored as "on" or "off". A missing field takes the default the launcher
+# assumes: smartcard on, because it was always passed before this existed and
+# saved connections must keep working; printer off, because redirecting every
+# CUPS queue into a session is something to opt into.
+device_state() {
+  local id="$1" field="$2" default="$3" v
+  v="$(conn_get "$id" "$field")"
+  [[ "$v" == on || "$v" == off ]] || v="$default"
+  printf '%s' "$v"
+}
+
+edit_devices() {
+  local id="$1" answer choice sc pr
+  while true; do
+    sc="$(device_state "$id" smartcard on)"
+    pr="$(device_state "$id" printer off)"
+    answer="$(pick 'Devices (select to toggle)' \
+      "$GLYPH_EDIT"$'\t'"Smartcard"$'\t'"$sc" \
+      "$GLYPH_EDIT"$'\t'"Printer"$'\t'"$pr — local CUPS printers")" || return 0
+    choice="${answer%%$'\t'*}"
+    case "$choice" in
+      Smartcard)
+        [[ "$sc" == on ]] && sc=off || sc=on
+        conn_set "$id" smartcard "$sc"
+        notify "Smartcard redirection $sc."
+        ;;
+      Printer)
+        [[ "$pr" == on ]] && pr=off || pr=on
+        conn_set "$id" printer "$pr"
+        notify "Printer redirection $pr."
+        ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
 # --------------------------------------------------------------- keybinding
 
 # Opening the manager from a key rather than the bar. The binding is optional
@@ -668,7 +707,8 @@ new_connection() {
   secret_set "$id" "$server" password "$password" || die "Could not write to the keyring."
   jq --arg id "$id" --arg server "$server" --arg username "$username" \
     '.connections += [{id: $id, name: "", server: $server, username: $username,
-                       display: "all", monitors: [], workspace: "", network: ""}]' \
+                       display: "all", monitors: [], workspace: "", network: "",
+                       smartcard: "on", printer: "off"}]' \
     "$INDEX_FILE" | write_index
   notify "Connection saved."
 }
@@ -687,7 +727,8 @@ edit_connection() {
       "$GLYPH_EDIT	Username" \
       "$GLYPH_EDIT	Password" \
       "$GLYPH_HOST	Display" \
-      "$GLYPH_EDIT	Network")" || return 0
+      "$GLYPH_EDIT	Network" \
+      "$GLYPH_EDIT	Devices")" || return 0
 
     case "$field" in
       Name)
@@ -723,6 +764,9 @@ edit_connection() {
         ;;
       Network)
         edit_network "$id"
+        ;;
+      Devices)
+        edit_devices "$id"
         ;;
       *) return 0 ;;
     esac
