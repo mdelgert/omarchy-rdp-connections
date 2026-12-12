@@ -6,7 +6,7 @@ RDP Connections is an Omarchy Quattro bar widget for creating, editing, removing
 
 Enable the plugin in Omarchy. Select **RDP** from the bar, then choose **Connect**, **New connection**, **Edit connection**, or **Remove connection**. The connection flow asks only for a server, user name, and password.
 
-**Edit connection** additionally offers a display **Name**, a **Display** choice, and a **Network** choice.
+**Edit connection** additionally offers a display **Name**, a **Display** choice, a **Network** choice, and **Devices**.
 
 **Display** has four modes, because "how many screens should Windows see" and "where should this session sit on my desktop" are different questions and cannot both be answered at once — a fullscreen session that spans several outputs cannot also live on one workspace.
 
@@ -20,6 +20,8 @@ Enable the plugin in Omarchy. Select **RDP** from the bar, then choose **Connect
 **Workspace** is the mode to reach for alongside a monitor-management plugin. It records no monitor identity at all: which physical panel workspace 5 is belongs entirely to Hyprland's `workspace_rule` pins, so rearranging displays by hand or through a plugin such as [hyprmoncfg](https://github.com/crmne/omarchy-hyprmoncfg) or Monitor Studio needs no change here. **Specific monitors** stays for the case a workspace cannot express: a guest that should see more than one display.
 
 **Network** sets FreeRDP's connection type. **Auto** is the default and the same thing FreeRDP does on its own: it measures the link during the handshake and adapts as it goes. **LAN** pins the profile instead — every desktop effect stays on and the probing stops — which suits a host on the same wire and hurts over a VPN or anything whose bandwidth moves. **Broadband**, **WAN**, and **Modem** pin the correspondingly leaner profiles.
+
+**Devices** switches local devices through to the session, per connection: **Smartcard** (on by default) and **Printer** (off by default; when on, every local CUPS printer appears in Windows). Select a row to toggle it.
 
 Display scaling is applied automatically. RDP only carries three scale factors, so the Hyprland scale of the session's primary screen — the first saved monitor, the workspace's own screen, or the focused one when the connection spans everything — is snapped to 100%, 140%, or 180%.
 
@@ -122,7 +124,7 @@ https://github.com/mdelgert/omarchy-rdp-connections
 
 ## Data handling
 
-The connection password is stored in the user's Secret Service keyring. The server, user name, display name, display choice, and network type are stored as configuration in `$XDG_STATE_HOME/omarchy-rdp-connections/connections.json`, an owner-only file in an owner-only directory, keyed by the same opaque identifier used for the keyring entry.
+The connection password is stored in the user's Secret Service keyring. The server, user name, display name, display choice, network type, and device toggles are stored as configuration in `$XDG_STATE_HOME/omarchy-rdp-connections/connections.json`, an owner-only file in an owner-only directory, keyed by the same opaque identifier used for the keyring entry.
 
 That line is drawn deliberately. While a session is unlocked, the Secret Service is readable over D-Bus by any process running as the user, which is the same exposure as an owner-only file — so the keyring only earns its cost for the one value whose disclosure at rest cannot be undone. This is the split Remmina, `mstsc`, and `ssh_config` all make: identity and configuration in config, authentication material in the keyring. A consequence worth having is that the connection list still renders, and can still be edited or removed, while the keyring is locked; only connecting needs an unlock.
 
